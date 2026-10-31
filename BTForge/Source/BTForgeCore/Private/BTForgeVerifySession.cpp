@@ -583,6 +583,56 @@ bool FBTForgeVerifyOptions::Parse(const FString& OptionsJson, FString& OutError)
 		MinPawnDisplacement = Number;
 	}
 	ExpectedActiveTask = Root->HasField(TEXT("expectedActiveTask")) ? Root->GetStringField(TEXT("expectedActiveTask")) : FString();
+	// Branch assertions. A looped tree that never leaves the wrong subtree still
+	// reports "kept running" - these two options are how a caller says which
+	// subtree it expects to reach, and which one it forbids.
+	if (Root->HasField(TEXT("expectedBranchVisits")))
+	{
+		const TSharedPtr<FJsonObject>* Visits = nullptr;
+		if (!Root->TryGetObjectField(TEXT("expectedBranchVisits"), Visits) || Visits == nullptr || !Visits->IsValid())
+		{
+			OutError = TEXT("expectedBranchVisits must be an object {\"NodeName\": minEntries}");
+			return false;
+		}
+		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Visits)->Values)
+		{
+			double MinValue = 1.0;
+			const TSharedPtr<FJsonObject>* Range = nullptr;
+			if (Pair.Value->TryGetObject(Range) && Range != nullptr && Range->IsValid())
+			{
+				if (!(*Range)->TryGetNumberField(TEXT("min"), MinValue))
+				{
+					OutError = FString::Printf(TEXT("expectedBranchVisits.%s.min must be a number"), *Pair.Key);
+					return false;
+				}
+			}
+			else if (!Pair.Value->TryGetNumber(MinValue))
+			{
+				OutError = FString::Printf(TEXT("expectedBranchVisits.%s must be a number or {\"min\": n}"), *Pair.Key);
+				return false;
+			}
+			ExpectedBranchVisits.Add(Pair.Key, FMath::Max(1, FMath::RoundToInt(MinValue)));
+		}
+	}
+	if (Root->HasField(TEXT("forbidBranches")))
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Forbid = nullptr;
+		if (!Root->TryGetArrayField(TEXT("forbidBranches"), Forbid) || Forbid == nullptr)
+		{
+			OutError = TEXT("forbidBranches must be an array of node names");
+			return false;
+		}
+		for (const TSharedPtr<FJsonValue>& Item : *Forbid)
+		{
+			FString Name;
+			if (!Item.IsValid() || !Item->TryGetString(Name) || Name.IsEmpty())
+			{
+				OutError = TEXT("forbidBranches must contain non-empty node name strings");
+				return false;
+			}
+			ForbiddenBranches.Add(Name);
+		}
+	}
 	// Object-valued options accept a real object or a JSON string, and reject anything
 	// else: the MCP layer passes user JSON through as text, but a caller typing
 	// "blackboardInit": "x" must not silently verify against the default key values.
@@ -712,6 +762,8 @@ FString FBTForgeVerifyManager::StartVerify(const FString& OptionsJson)
 	Session.BBComp = nullptr;
 	Session.Samples.Reset();
 	Session.ActiveTasksSeen.Reset();
+	Session.NodeEnterCounts.Reset();
+	Session.PrevActiveNodes.Reset();
 	Session.LogErrors.Reset();
 	Session.LogWarnings.Reset();
 	Session.ResultJson.Reset();
@@ -774,7 +826,10 @@ FString FBTForgeVerifyManager::StartVerify(const FString& OptionsJson)
 	GUnrealEd->RequestPlaySession(Params);
 	Session.bPIERequested = true;
 
-	Session.TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FBTForgeVerifyManager::Tick), 0.1f);
+	// 0.02s instead of 0.1s: a latent task that finishes in two frames (a RunEQS
+	// task on a small grid) can fall entirely between two 100ms samples, which made
+	// "this branch ran" assertions unreliable. 400 samples still cover 8s.
+	Session.TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FBTForgeVerifyManager::Tick), 0.02f);
 
 	return FString::Printf(TEXT("{\"ok\":true,\"sessionId\":\"%s\",\"status\":\"pending\",\"mapPath\":\"%s\",\"mapPathAutoDefaulted\":%s}"),
 		*Session.SessionId, *JsonEscape(Session.Options.ResolvedMapPath),
@@ -1170,6 +1225,42 @@ void FBTForgeVerifyManager::RecordSample(double Elapsed)
 		Session.bSawRunning = true;
 	}
 	Session.ActiveTasksSeen.Add(ActiveTasks);
+
+	// Count *entries* per node, not samples: DescribeActiveTasks returns
+	// "BT_X::Node[12], BT_X::Other[7]" (or "None"). Edge-triggered so a task that
+	// stays active for 3s counts once, and a branch that keeps being re-entered
+	// counts each time - which is what "did this branch run" means.
+	TSet<FString> CurrentNodes;
+	TArray<FString> Parts;
+	ActiveTasks.ParseIntoArray(Parts, TEXT(","), true);
+	for (FString Part : Parts)
+	{
+		Part.TrimStartAndEndInline();
+		int32 ColonIndex = INDEX_NONE;
+		if (!Part.FindLastChar(TEXT(':'), ColonIndex))
+		{
+			continue; // "None" or a plugin string without the BT prefix
+		}
+		FString NodeName = Part.Mid(ColonIndex + 1);
+		int32 BracketIndex = INDEX_NONE;
+		if (NodeName.FindLastChar(TEXT('['), BracketIndex))
+		{
+			NodeName = NodeName.Left(BracketIndex);
+		}
+		NodeName.TrimStartAndEndInline();
+		if (!NodeName.IsEmpty() && !NodeName.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+		{
+			CurrentNodes.Add(NodeName);
+		}
+	}
+	for (const FString& NodeName : CurrentNodes)
+	{
+		if (!Session.PrevActiveNodes.Contains(NodeName))
+		{
+			Session.NodeEnterCounts.FindOrAdd(NodeName) += 1;
+		}
+	}
+	Session.PrevActiveNodes = CurrentNodes;
 	if (Session.Samples.Num() < 400)
 	{
 		Session.Samples.Add(FString::Printf(TEXT("{\"t\":%.2f,\"running\":%s,\"tasks\":\"%s\"}"),
@@ -1478,6 +1569,35 @@ void FBTForgeVerifyManager::FinishSession(const FString& Error)
 			bSeen ? TEXT("") : TEXT("expected task never appeared; seen: ") + FString::Join(Session.ActiveTasksSeen.Array(), TEXT(",")));
 	}
 
+	// Branch assertions: which subtree did the run actually enter?
+	{
+		TArray<FString> VisitedNames;
+		Session.NodeEnterCounts.GetKeys(VisitedNames);
+		VisitedNames.Sort();
+		TArray<FString> VisitedDetail;
+		for (const FString& NodeName : VisitedNames)
+		{
+			VisitedDetail.Add(FString::Printf(TEXT("%s=%d"), *NodeName, Session.NodeEnterCounts.FindChecked(NodeName)));
+		}
+		const FString VisitedText = VisitedDetail.Num() > 0 ? FString::Join(VisitedDetail, TEXT(", ")) : TEXT("<no node became active>");
+		for (const TPair<FString, int32>& Pair : Session.Options.ExpectedBranchVisits)
+		{
+			const int32* Count = Session.NodeEnterCounts.Find(Pair.Key);
+			const int32 Actual = Count != nullptr ? *Count : 0;
+			Checks.Add(Actual >= Pair.Value,
+				FString::Printf(TEXT("branch_entered_%s"), *Pair.Key),
+				FString::Printf(TEXT("entered %d time(s), required >= %d; visited: %s"), Actual, Pair.Value, *VisitedText));
+		}
+		for (const FString& Forbidden : Session.Options.ForbiddenBranches)
+		{
+			const int32* Count = Session.NodeEnterCounts.Find(Forbidden);
+			const int32 Actual = Count != nullptr ? *Count : 0;
+			Checks.Add(Actual == 0,
+				FString::Printf(TEXT("branch_forbidden_%s"), *Forbidden),
+				Actual == 0 ? TEXT("never became active") : FString::Printf(TEXT("became active %d time(s); visited: %s"), Actual, *VisitedText));
+		}
+	}
+
 	const bool bTreeRunning = BTComponent != nullptr && BTComponent->IsRunning();
 	if (Session.Options.Mode == TEXT("Looped"))
 	{
@@ -1551,6 +1671,19 @@ void FBTForgeVerifyManager::FinishSession(const FString& Error)
 		BlackboardFinal = FString::Join(Pairs, TEXT(","));
 	}
 
+	FString BranchVisitsJson;
+	{
+		TArray<FString> NodeNames;
+		Session.NodeEnterCounts.GetKeys(NodeNames);
+		NodeNames.Sort();
+		TArray<FString> Pairs;
+		for (const FString& NodeName : NodeNames)
+		{
+			Pairs.Add(FString::Printf(TEXT("\"%s\":%d"), *JsonEscape(NodeName), Session.NodeEnterCounts.FindChecked(NodeName)));
+		}
+		BranchVisitsJson = FString::Join(Pairs, TEXT(","));
+	}
+
 	// One source of truth: pass is the AND of every check, and status is derived
 	// from that same boolean (never from searching the serialized text).
 	const bool bPass = Checks.AllPass();
@@ -1560,7 +1693,7 @@ void FBTForgeVerifyManager::FinishSession(const FString& Error)
 	Session.ResultJson = FString::Printf(
 		TEXT("{\"ok\":true,\"sessionId\":\"%s\",\"status\":\"%s\",\"kind\":\"bt\",\"pass\":%s,")
 		TEXT("\"error\":\"%s\",\"checks\":[%s],\"checksPassed\":%d,\"checksTotal\":%d,\"samples\":[%s],")
-		TEXT("\"activeTasksSeen\":[%s],\"durationSec\":%.2f,\"frameMaxSec\":%.3f,\"pawnDisplacement\":%.1f,")
+		TEXT("\"activeTasksSeen\":[%s],\"branchVisits\":{%s},\"durationSec\":%.2f,\"frameMaxSec\":%.3f,\"pawnDisplacement\":%.1f,")
 		TEXT("\"pawnStart\":[%.1f,%.1f,%.1f],\"pawnEnd\":[%.1f,%.1f,%.1f],\"pawnStartCaptured\":%s,")
 		TEXT("\"mapPath\":\"%s\",\"fixture\":{\"controller\":%s,\"pawn\":%s},")
 		TEXT("\"blackboardFinal\":{%s},\"logErrors\":%s,\"logWarnings\":%s,\"logWarningsCount\":%d,\"elapsedSec\":%.2f}"),
@@ -1572,6 +1705,7 @@ void FBTForgeVerifyManager::FinishSession(const FString& Error)
 		Checks.Passed, Checks.Total,
 		*FString::Join(Session.Samples, TEXT(",")),
 		*JsonStringArray(Session.ActiveTasksSeen.Array()),
+		*BranchVisitsJson,
 		Elapsed,
 		Session.MaxTickDelta,
 		PawnDisplacement,

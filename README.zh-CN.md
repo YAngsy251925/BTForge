@@ -53,6 +53,16 @@ Agent 负责**规划与写规格**；确定性写入器负责**建资产**；校
 | `get_verify_result` | 轮询该会话：`pass` + `checks[]` + 执行时间线 + 终态 |
 | `repair_graph` | 丢弃陈旧的编辑器图，让行为树编辑器下次打开时从数据链重建（无头 `build_behavior_tree` 之后的维护步骤；资产在编辑器中打开时拒绝执行） |
 
+### 护栏：「结构正确、语义悬空」不再能蒙混过关
+
+- **`externalKeys` 要证据**：写 `{"TargetEnemy": {"writtenBy": "/ShooterCore/Bot/B_AI_Controller_LyraShooter"}}`，
+  而不是一句自由文本。写入方会被解析成类/蓝图，并检查它是否真有绑定该键的黑板选择器
+  （退一步：包文件里是否序列化了这个键名）。未验证的声明进 `dataflow.unverifiedExternalKeys[]`、
+  把 `verdict` 降为 `warn`，加 `"strictExternalKeys": true` 则直接失败。
+  这条专治「树里读了、外面没人写」的键——典型就是 `Health < 30%` 让 Bot 永远退不出来。
+- **`start_verify` 断言分支，不只是"还在跑"**：`expectedBranchVisits` / `forbidBranches`
+  会检查树到底进了哪一段（结果里带 `branchVisits`），采样提到 50Hz，两帧就结束的任务也能抓到。
+
 ### 规格覆盖范围
 
 - **BT 节点**：复合 `Sequence`/`Selector`；任务 `Wait`、`MoveTo`、`RunEQS`；服务 `RunEQS`；装饰器 `Blackboard`。此外接受任意非抽象 `UBTCompositeNode` / `UBTTaskNode` / `UBTService` / `UBTDecorator` **类路径**——包括项目蓝图类，如 `/Game/AI/BTS_Shoot.BTS_Shoot_C`。

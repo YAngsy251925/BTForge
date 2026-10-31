@@ -3,6 +3,33 @@
 All notable changes to BT Forge are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.8.0] — 2026-11-01
+
+### Added
+
+- **`externalKeys` now needs evidence.** A declaration can be
+  `{"writtenBy": "/Path/To/Writer", "evidence": "..."}` instead of a bare reason
+  string. The writer is resolved to a class/blueprint and its CDO is checked for a
+  `FBlackboardKeySelector` actually bound to that key, so a promise like
+  `{"Health": "attribute set sync"}` can no longer silence the dead-gate check
+  without pointing at code. Unverified declarations are reported in
+  `dataflow.unverifiedExternalKeys[]`, `dataflow.externalKeys[]` explains each one,
+  and the top-level `verdict` flips to `warn`. Set `"strictExternalKeys": true` on
+  the tree root to make an unverified declaration a build failure.
+- **Branch assertions in `start_verify`.** `expectedBranchVisits`
+  (`{"NodeName": minEntries}`) and `forbidBranches` (`["NodeName"]`) turn "the tree
+  kept running" into "the tree ran the right subtree". Node entries are counted
+  edge-triggered from `DescribeActiveTasks`, exposed as `branchVisits` in the
+  result, and asserted as `branch_entered_<Node>` / `branch_forbidden_<Node>`
+  checks. Without this, a looped tree stuck in the wrong branch still passed.
+
+### Why
+
+A behavior tree can be structurally perfect and still dead: the key that gates a
+branch is read inside the tree, written by nobody outside it, and the spec says
+"someone else writes it". Both new features exist to make that failure visible
+without trusting the caller's prose.
+
 ## [2.7.0] — 2026-10-31
 
 ### Added

@@ -24,6 +24,7 @@ public:
 	 * OptionsJson: {"kind":"bt"|"eqs", "assetPath":"...", "mapPath":"?"(opt),
 	 *   bt: "mode":"SingleRun"|"Looped", "durationSec":n, "expectedDurationSec":n,
 	 *       "toleranceSec":n, "expectedActiveTask":"BTTask_Wait", "expectedMinPawnDisplacement":n,
+	 *       "expectedBranchVisits":{"NodeName":min}, "forbidBranches":["NodeName"],
 	 *       "blackboardInit":{"Key":value}, "fixturePawn":true|false,
 	 *       (blackboardInit accepts a number/bool/string/[x,y,z] per key type, an
 	 *        object/class path for Object/Class keys, and the runtime-only tokens

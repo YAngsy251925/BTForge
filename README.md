@@ -53,6 +53,22 @@ The agent stays a **planner and spec author**; the deterministic writer owns ass
 | `get_verify_result` | Polls a verify session; returns machine-readable checks (started/running/finished-in-window/no-log-errors), execution timeline and final blackboard/EQS results |
 | `repair_graph` | Drop a stale editor graph so the Behavior Tree editor rebuilds it from the data chain on next open (maintenance after a headless `build_behavior_tree`; refuses while the asset is open in an editor) |
 
+### Guardrails against "structurally fine, semantically dead"
+
+- **`externalKeys` declarations need evidence.** Write
+  `{"TargetEnemy": {"writtenBy": "/ShooterCore/Bot/B_AI_Controller_LyraShooter"}}`
+  instead of a free-text reason. The writer is resolved to a class/blueprint and
+  checked for a blackboard selector bound to that key (falling back to "the package
+  serializes this key name"). Unverified declarations show up in
+  `dataflow.unverifiedExternalKeys[]`, flip the result's `verdict` to `warn`, and
+  become fatal with `"strictExternalKeys": true`. This is what catches a key that
+  the tree reads and **nobody** writes - the classic "Health < 30%" branch that
+  never lets a bot leave its retreat state.
+- **`start_verify` asserts branches, not just liveness.** `expectedBranchVisits`
+  and `forbidBranches` fail the run when the tree never enters the subtree you
+  expect (or enters one you forbade), with `branchVisits` in the result. Sampling
+  runs at 50 Hz so two-frame tasks are still observed.
+
 ### Spec coverage
 
 - **BT nodes**: composites `Sequence`/`Selector`; tasks `Wait`, `MoveTo`, `RunEQS`; services `RunEQS`; decorator `Blackboard`. Any non-abstract `UBTCompositeNode` / `UBTTaskNode` / `UBTService` / `UBTDecorator` **class path** is also accepted — including project Blueprint classes such as `/Game/AI/BTS_Shoot.BTS_Shoot_C`.

@@ -44,6 +44,13 @@ struct FBTForgeVerifyOptions
 	double ExpectedDurationSec = -1.0; // -1 = not set
 	double MinPawnDisplacement = -1.0; // -1 = do not assert fixture pawn movement (M4 golden path)
 	FString ExpectedActiveTask;   // optional substring match against DescribeActiveTasks
+	/** Node-name -> minimum number of times it must become active. "The tree is
+	 *  running" is not "the tree runs the right branch": without this a looping
+	 *  tree that is stuck in the wrong subtree still passes. */
+	TMap<FString, int32> ExpectedBranchVisits;
+	/** Node names that must never become active (e.g. a retreat branch nobody should
+	 *  reach when the key that gates it has no writer). */
+	TArray<FString> ForbiddenBranches;
 	TSharedPtr<FJsonObject> BlackboardInit; // optional {"Key": value,...}
 	bool BareGameMode = true;     // override PIE GameMode with bare AGameModeBase
 	FString GameModeClassPath;    // optional explicit GameMode class path
@@ -84,6 +91,8 @@ struct FBTForgeVerifySession
 
 	TArray<FString> Samples;            // JSON fragments: {"t":..,"running":..,"tasks":".."}
 	TSet<FString> ActiveTasksSeen;
+	TMap<FString, int32> NodeEnterCounts;   // branch assertions: times each node became active
+	TSet<FString> PrevActiveNodes;          // edge detection for NodeEnterCounts
 	TArray<FString> LogErrors;
 	TArray<FString> LogWarnings;
 	FOutputDevice* LogCapture = nullptr;

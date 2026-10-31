@@ -2,6 +2,9 @@
 
 #include "BTForgeBehaviorNodes.h"
 #include "AssetToolsModule.h"
+#include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
+#include "Containers/StringConv.h"
 #include "BehaviorTree/BehaviorTree.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Bool.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Float.h"
@@ -806,6 +809,145 @@ namespace
 		return ReaderScope.Len() > WriterScope.Len() && ReaderScope[WriterScope.Len()] == TEXT('.');
 	}
 
+	/** An externalKeys declaration: a promise that some code outside the tree writes
+	 *  this key. The promise is only worth something if WrittenBy resolves to the
+	 *  thing that actually binds the key, so it is verified at parse time. */
+	struct FBTForgeExternalKeyDecl
+	{
+		FString Reason;
+		FString WrittenBy;
+		bool bVerified = false;
+		FString Detail;
+	};
+
+	/** Weak evidence: the package that is supposed to write the key must at least
+	 *  mention it. A blueprint that writes a key through SetValueAs nodes has no
+	 *  selector UPROPERTY to inspect, but the key name is still serialized inside
+	 *  its .uasset - and a package that never mentions the key cannot write it. */
+	bool VerifyExternalKeyByPackageScan(const FString& ObjectPath, const FString& Key, FString& OutDetail)
+	{
+		const FString PackageName = FPackageName::ObjectPathToPackageName(ObjectPath);
+		if (PackageName.IsEmpty())
+		{
+			return false;
+		}
+		FString Filename;
+		if (!FPackageName::DoesPackageExist(PackageName, &Filename) || Filename.IsEmpty())
+		{
+			return false;
+		}
+		TArray<uint8> Data;
+		if (!FFileHelper::LoadFileToArray(Data, *Filename) || Data.Num() == 0)
+		{
+			return false;
+		}
+		const FTCHARToUTF8 KeyUtf8(*Key);
+		const uint8* Haystack = Data.GetData();
+		const int32 HaystackSize = Data.Num();
+		const uint8* Needle = reinterpret_cast<const uint8*>(KeyUtf8.Get());
+		const int32 NeedleSize = KeyUtf8.Length();
+		bool bFound = false;
+		for (int32 Index = 0; NeedleSize > 0 && Index + NeedleSize <= HaystackSize; ++Index)
+		{
+			if (FMemory::Memcmp(Haystack + Index, Needle, NeedleSize) == 0)
+			{
+				bFound = true;
+				break;
+			}
+		}
+		if (!bFound)
+		{
+			return false;
+		}
+		OutDetail = FString::Printf(TEXT("weak evidence: %s serializes '%s' (written through graph nodes rather than a selector property)"), *PackageName, *Key);
+		return true;
+	}
+
+	/** Resolve WrittenBy to a class and check that it binds Key through one of its
+	 *  FBlackboardKeySelector properties (CDO value). A declaration that cannot be
+	 *  resolved is reported as unverified - "the attribute set syncs it" is not
+	 *  evidence, a path is. */
+	bool VerifyExternalKeyWriter(const FString& Key, const FString& WrittenBy, bool& bOutVerified, FString& OutDetail)
+	{
+		bOutVerified = false;
+		if (WrittenBy.IsEmpty())
+		{
+			OutDetail = TEXT("no writtenBy: a reason string alone cannot be checked against the project");
+			return false;
+		}
+		UClass* WriterClass = LoadObject<UClass>(nullptr, *WrittenBy);
+		if (WriterClass == nullptr)
+		{
+			if (UBlueprint* Blueprint = LoadObject<UBlueprint>(nullptr, *WrittenBy))
+			{
+				WriterClass = Blueprint->GeneratedClass;
+			}
+		}
+		if (WriterClass == nullptr)
+		{
+			if (UObject* Any = LoadObject<UObject>(nullptr, *WrittenBy))
+			{
+				WriterClass = Any->GetClass();
+			}
+		}
+		if (WriterClass == nullptr)
+		{
+			OutDetail = FString::Printf(TEXT("'%s' does not resolve to a class, blueprint or asset"), *WrittenBy);
+			return false;
+		}
+		UObject* CDO = WriterClass->GetDefaultObject();
+		bool bSawSelector = false;
+		TArray<FString> SeenStructs;
+		TArray<FString> SeenSelectors;
+		for (TFieldIterator<FProperty> It(WriterClass); It; ++It)
+		{
+			FStructProperty* Selector = CastField<FStructProperty>(*It);
+			if (Selector == nullptr)
+			{
+				continue;
+			}
+			if (SeenStructs.Num() < 8)
+			{
+				SeenStructs.Add(FString::Printf(TEXT("%s:%s"), *Selector->GetName(),
+					Selector->Struct != nullptr ? *Selector->Struct->GetName() : TEXT("?")));
+			}
+			if (Selector->Struct != FBlackboardKeySelector::StaticStruct())
+			{
+				continue;
+			}
+			bSawSelector = true;
+			FName BoundName;
+			const bool bRead = CDO != nullptr && ReadSelectorKeyName(Selector, Selector->ContainerPtrToValuePtr<void>(CDO), BoundName);
+			if (SeenSelectors.Num() < 8)
+			{
+				SeenSelectors.Add(FString::Printf(TEXT("%s=%s"), *Selector->GetName(), bRead ? *BoundName.ToString() : TEXT("<unread>")));
+			}
+			if (bRead && BoundName == FName(*Key))
+			{
+				bOutVerified = true;
+				OutDetail = FString::Printf(TEXT("verified: %s.%s binds '%s'"), *WriterClass->GetName(), *Selector->GetName(), *Key);
+				return true;
+			}
+		}
+		if (bSawSelector)
+		{
+			OutDetail = FString::Printf(TEXT("'%s' selects [%s] but none binds '%s'"),
+				*WriterClass->GetName(), *FString::Join(SeenSelectors, TEXT(", ")), *Key);
+		}
+		else
+		{
+			OutDetail = FString::Printf(TEXT("'%s' has no FBlackboardKeySelector; struct fields seen: [%s]"),
+				*WriterClass->GetName(), *FString::Join(SeenStructs, TEXT(", ")));
+			// No selector UPROPERTY: fall back to "the package mentions this key".
+			if (VerifyExternalKeyByPackageScan(WrittenBy, Key, OutDetail))
+			{
+				bOutVerified = true;
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** One aggregated key flow across the built tree. */
 	struct FKeyFlow
 	{
@@ -823,7 +965,7 @@ namespace
 	 *  OutFatal; non-fatal ones (orphan writers, scope, abort, unknown
 	 *  effects) land in the dataflow report. */
 	void AnalyzeKeyDataflow(UBTCompositeNode* Root, const UBlackboardData* BlackboardAsset,
-		const TMap<FString, FString>& ExternalKeys, const TMap<FName, TMap<FName, bool>>& NodeEffects,
+		const TMap<FString, FBTForgeExternalKeyDecl>& ExternalKeys, const TMap<FName, TMap<FName, bool>>& NodeEffects,
 		const TSharedRef<FJsonObject>& OutDataflow, FString& OutFatal)
 	{
 		TMap<FName, FKeyFlow> Flows;
@@ -967,10 +1109,14 @@ namespace
 
 			bool bExternal = Flow.bExternal;
 			FString Reason = Flow.ExternalReason;
-			if (const FString* Declared = ExternalKeys.Find(KeyName.ToString()))
+			if (const FBTForgeExternalKeyDecl* Declared = ExternalKeys.Find(KeyName.ToString()))
 			{
 				bExternal = true;
-				Reason = *Declared;
+				Reason = Declared->Reason.IsEmpty() ? Declared->WrittenBy : Declared->Reason;
+				if (!Declared->bVerified)
+				{
+					Reason += TEXT(" [unverified: ") + Declared->Detail + TEXT("]");
+				}
 			}
 			// the engine writes the SelfActor key when the blackboard initializes
 			// (AAIController::InitializeBlackboard) - implicitly external.
@@ -1086,6 +1232,27 @@ namespace
 		{
 			Unknown.Add(MakeShared<FJsonValueString>(ClassName));
 		}
+		TArray<TSharedPtr<FJsonValue>> ExternalReports;
+		TArray<TSharedPtr<FJsonValue>> UnverifiedExternals;
+		TArray<FString> ExternalKeyNames;
+		ExternalKeys.GetKeys(ExternalKeyNames);
+		ExternalKeyNames.Sort();
+		for (const FString& ExternalKeyName : ExternalKeyNames)
+		{
+			const FBTForgeExternalKeyDecl& Decl = ExternalKeys.FindChecked(ExternalKeyName);
+			TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
+			Item->SetStringField(TEXT("key"), ExternalKeyName);
+			Item->SetStringField(TEXT("writtenBy"), Decl.WrittenBy);
+			Item->SetBoolField(TEXT("verified"), Decl.bVerified);
+			Item->SetStringField(TEXT("detail"), Decl.Detail);
+			ExternalReports.Add(MakeShared<FJsonValueObject>(Item));
+			if (!Decl.bVerified)
+			{
+				UnverifiedExternals.Add(MakeShared<FJsonValueString>(ExternalKeyName));
+			}
+		}
+		OutDataflow->SetArrayField(TEXT("externalKeys"), ExternalReports);
+		OutDataflow->SetArrayField(TEXT("unverifiedExternalKeys"), UnverifiedExternals);
 		OutDataflow->SetArrayField(TEXT("unknownEffects"), Unknown);
 		OutDataflow->SetStringField(TEXT("note"), TEXT("deadGates fail the build when every node's effects are known; with unregistered nodes present they are reported but not fatal - declare nodeEffects for those classes. externalKeys declares keys fed from outside the tree (tree root works for build, tree root or BlackboardJson for validate)"));
 	}
@@ -1093,7 +1260,7 @@ namespace
 	/** Parse the optional spec-level declarations: "externalKeys": {name: reason}
 	 *  and "nodeEffects": {ClassName: {writes:[...], reads:[...]}}. */
 	bool ParseKeyDeclarations(const TSharedPtr<FJsonObject>& RootSpec, const TSharedPtr<FJsonObject>& BlackboardSpec,
-		TMap<FString, FString>& OutExternalKeys, TMap<FName, TMap<FName, bool>>& OutNodeEffects, FString& OutError)
+		TMap<FString, FBTForgeExternalKeyDecl>& OutExternalKeys, TMap<FName, TMap<FName, bool>>& OutNodeEffects, FString& OutError)
 	{
 		// Declarations live in the blackboard spec when there is one (that is the
 		// contract about keys) and are still accepted on the tree root for callers
@@ -1109,9 +1276,32 @@ namespace
 			{
 				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*ExternalObject)->Values)
 				{
+					FBTForgeExternalKeyDecl Decl;
 					FString Reason;
-					Pair.Value->TryGetString(Reason);
-					OutExternalKeys.Add(Pair.Key, Reason);
+					if (Pair.Value->TryGetString(Reason))
+					{
+						// legacy form: a free-text promise. Accepted, but it cannot be
+						// checked and is therefore reported as unverified.
+						Decl.Reason = Reason;
+						VerifyExternalKeyWriter(Pair.Key, FString(), Decl.bVerified, Decl.Detail);
+					}
+					else
+					{
+						const TSharedPtr<FJsonObject>* DeclObject = nullptr;
+						if (!Pair.Value->TryGetObject(DeclObject) || DeclObject == nullptr || !DeclObject->IsValid())
+						{
+							OutError = FString::Printf(TEXT("externalKeys.%s: expected a reason string or {\"writtenBy\":\"<object path>\",\"evidence\":\"...\"}"), *Pair.Key);
+							return false;
+						}
+						FString WrittenBy;
+						FString Evidence;
+						(*DeclObject)->TryGetStringField(TEXT("writtenBy"), WrittenBy);
+						(*DeclObject)->TryGetStringField(TEXT("evidence"), Evidence);
+						Decl.WrittenBy = WrittenBy;
+						Decl.Reason = Evidence.IsEmpty() ? FString::Printf(TEXT("written by %s"), *WrittenBy) : Evidence;
+						VerifyExternalKeyWriter(Pair.Key, WrittenBy, Decl.bVerified, Decl.Detail);
+					}
+					OutExternalKeys.Add(Pair.Key, Decl);
 				}
 			}
 			const TSharedPtr<FJsonObject>* EffectsObject = nullptr;
@@ -1161,17 +1351,48 @@ namespace
 	/** Run the dataflow analysis and finish a validate/build result. Fatal
 	 *  findings (dead gates) flip ok:false with the dataflow attached. */
 	FString FinishWithKeyDataflow(UBehaviorTree* Tree, UBTCompositeNode* Root,
-		const TSharedPtr<FJsonObject>& RootSpec, const TMap<FString, FString>& ExternalKeys,
+		const TSharedPtr<FJsonObject>& RootSpec, const TMap<FString, FBTForgeExternalKeyDecl>& ExternalKeys,
 		const TMap<FName, TMap<FName, bool>>& NodeEffects, TSharedRef<FJsonObject> Result)
 	{
 		TSharedRef<FJsonObject> Dataflow = MakeShared<FJsonObject>();
 		FString Fatal;
 		AnalyzeKeyDataflow(Root, Tree ? Tree->BlackboardAsset : nullptr, ExternalKeys, NodeEffects, Dataflow, Fatal);
 		Result->SetObjectField(TEXT("dataflow"), Dataflow);
+
+		// An unverified external key is a promise nobody checked. Warn by default so
+		// existing specs keep working; "strictExternalKeys": true makes it fatal.
+		TArray<FString> UnverifiedNames;
+		const TArray<TSharedPtr<FJsonValue>>* Unverified = nullptr;
+		if (Dataflow->TryGetArrayField(TEXT("unverifiedExternalKeys"), Unverified) && Unverified != nullptr)
+		{
+			for (const TSharedPtr<FJsonValue>& Item : *Unverified)
+			{
+				if (Item.IsValid())
+				{
+					UnverifiedNames.Add(Item->AsString());
+				}
+			}
+		}
+		Result->SetStringField(TEXT("verdict"), UnverifiedNames.Num() > 0 ? TEXT("warn") : TEXT("ok"));
 		if (!Fatal.IsEmpty())
 		{
 			Result->SetBoolField(TEXT("ok"), false);
 			Result->SetStringField(TEXT("error"), Fatal);
+		}
+		else if (UnverifiedNames.Num() > 0)
+		{
+			bool bStrict = false;
+			if (RootSpec.IsValid())
+			{
+				RootSpec->TryGetBoolField(TEXT("strictExternalKeys"), bStrict);
+			}
+			if (bStrict)
+			{
+				Result->SetBoolField(TEXT("ok"), false);
+				Result->SetStringField(TEXT("error"), FString::Printf(
+					TEXT("unverified external key(s): %s. Declare each as {\"writtenBy\":\"<object path of the class/blueprint that writes it>\"}. A reason string alone is not evidence - this is the check that catches keys nobody actually writes (e.g. a Health key fed by nothing)."),
+					*FString::Join(UnverifiedNames, TEXT(", "))));
+			}
 		}
 		return JsonToString(Result);
 	}
@@ -1980,7 +2201,7 @@ FString UBTForgeLibrary::BuildBehaviorTree(const FString& AssetPath, const FStri
 		return MakeErrorJson(TEXT("root: 'decorators' gate a child's entry in its parent's children array; the root node has no parent slot"));
 	}
 
-	TMap<FString, FString> ExternalKeys;
+	TMap<FString, FBTForgeExternalKeyDecl> ExternalKeys;
 	TMap<FName, TMap<FName, bool>> NodeEffects;
 	// Build has no blackboard JSON (the asset already owns its keys): declarations
 	// come from the tree root here; ValidateBehaviorTree accepts either place.
@@ -2241,7 +2462,7 @@ FString UBTForgeLibrary::ValidateBehaviorTree(const FString& TreeJson, const FSt
 
 	int32 NodeCount = 0;
 	FString Error;
-	TMap<FString, FString> ExternalKeys;
+	TMap<FString, FBTForgeExternalKeyDecl> ExternalKeys;
 	TMap<FName, TMap<FName, bool>> NodeEffects;
 	if (!ParseKeyDeclarations(RootSpec, BlackboardSpec, ExternalKeys, NodeEffects, Error))
 	{
