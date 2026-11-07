@@ -30,6 +30,10 @@ public class BTForgeCore : ModuleRules
 			// M5: the spec-alias tables reference the runtime node library's
 			// classes directly (StaticClass), so renames break at compile time.
 			"BTForgeRuntime",
+			// ST decision-layer verification: the harness puts a UStateTreeComponent
+			// on the fixture pawn and samples GetActiveStateNames().
+			"StateTreeModule",
+			"GameplayStateTreeModule",
 			"UnrealEd"
 		});
 	}

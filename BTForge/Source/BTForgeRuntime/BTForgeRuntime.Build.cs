@@ -20,7 +20,10 @@ public class BTForgeRuntime : ModuleRules
 			"Core",
 			"CoreUObject",
 			"Engine",
-			"AIModule"
+			"AIModule",
+			// ST decision layer bridge. Requires the StateTree plugin to be
+			// enabled on the project (5.5+ ships it; 5.8 is the baseline).
+			"StateTreeModule"
 		});
 	}
 }

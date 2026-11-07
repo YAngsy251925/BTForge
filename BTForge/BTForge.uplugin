@@ -30,10 +30,30 @@
 			"TargetAllowList": [ "Editor" ]
 		},
 		{
+			"Name": "BTForgeStateTree",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"TargetAllowList": [ "Editor" ]
+		},
+		{
 			"Name": "BTForgeMCP",
 			"Type": "Editor",
 			"LoadingPhase": "Default",
 			"TargetAllowList": [ "Editor" ]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "StateTree",
+			"Enabled": true
+		},
+		{
+			"Name": "GameplayStateTree",
+			"Enabled": true
+		},
+		{
+			"Name": "PropertyBindingUtils",
+			"Enabled": true
 		}
 	]
 }

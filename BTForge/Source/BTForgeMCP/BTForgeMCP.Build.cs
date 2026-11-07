@@ -9,7 +9,10 @@ public class BTForgeMCP : ModuleRules
 		PublicDependencyModuleNames.AddRange(new string[]
 		{
 			"Core",
-			"BTForgeCore"
+			"BTForgeCore",
+			// StateTree tools (build_state_tree / validate_state_tree /
+			// get_state_tree_catalog) are thin wrappers over this editor module.
+			"BTForgeStateTree"
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[]

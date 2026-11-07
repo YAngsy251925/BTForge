@@ -5,6 +5,7 @@
 #include "BTForgeCatalogLibrary.h"
 #include "BTForgeEQSLibrary.h"
 #include "BTForgeReferenceLibrary.h"
+#include "BTForgeStateTreeLibrary.h"
 #include "BTForgeVerifyLibrary.h"
 #include "BTForgeLibrary.h"
 #include "Dom/JsonObject.h"
@@ -151,6 +152,26 @@ namespace
 				TEXT("get_capability_catalog"),
 				TEXT("Return a machine-readable inventory of what can be used in this project: native + project Blueprint BT node classes (with class paths and editable param names), EQS query assets, native/Blueprint EQS contexts, generators and tests, plus the short type aliases accepted by the spec language. Call this before authoring a spec so class paths are real instead of guessed. Read-only."),
 				TEXT(R"json({"type":"object","properties":{"SectionJson":{"type":["object","string"],"description":"Optional {\"section\":\"all\"|\"bt\"|\"eqs\"}; defaults to all."}},"required":[]})json")
+			},
+			{
+				TEXT("build_state_tree"),
+				TEXT("Build a StateTree asset from a JSON spec - the decision layer above Behavior Trees. States form a tree of State/Group/Subtree nodes; each state carries tasks (struct nodes such as /Script/BTForgeRuntime.BTForgeTask_RunBehaviorTree), enterConditions and transitions. Selection modes: Order, Utility (weighted random by utility, weight field), HighestUtility, Random, RandomWeighted. Transitions use trigger OnStateCompleted|OnTick|OnEvent with an optional GameplayTag event, optional delay seconds, priority Low|Normal|High|Critical, and target = a state name or Succeeded|Failed|Next. Validation runs before anything is created; a failed build leaves no asset behind. Fails if the asset already exists. Do not call while PIE is running. Only struct nodes are supported (Blueprint task/condition classes cannot be instantiated by the builder)."),
+				TEXT(R"json({"type":"object","properties":{"SpecJson":{"type":["object","string"],"description":"StateTree spec: {assetPath, schema?, contextActorClass?, root:{name,type,selection,tasksCompletion,children:[...]}}. Each state: {name, type:State|Group|Subtree, selection:Order|Utility|HighestUtility|Random|RandomWeighted, weight, tasks:[{class,params}], enterConditions:[{class,params}], transitions:[{trigger,event,target,priority,delay}], children:[...]}. A real JSON object is accepted directly."}},"required":["SpecJson"]})json")
+			},
+			{
+				TEXT("validate_state_tree"),
+				TEXT("Validate a StateTree spec WITHOUT creating or modifying any asset. Checks asset path shape, duplicate state names, node struct paths, and transition targets. Returns the first error with its JSON path, or {ok:true,states:N}. Use to iterate on a spec before build_state_tree."),
+				TEXT(R"json({"type":"object","properties":{"SpecJson":{"type":["object","string"],"description":"StateTree spec, same syntax as build_state_tree."}},"required":["SpecJson"]})json")
+			},
+			{
+				TEXT("inspect_state_tree"),
+				TEXT("Read a StateTree asset back as JSON: the state hierarchy (name, type, selection, weight, tasks with their current params, enter conditions, transitions with trigger/target/priority/delay/conditions), the schema class, the task/transition counts and whether the editor data is dirty (needs recompile). Use after build_state_tree to confirm what was actually written - the builder only reports counts. Read-only."),
+				TEXT(R"json({"type":"object","properties":{"AssetPath":{"type":"string","description":"StateTree asset path, e.g. /Game/AI/ST_Guard."}},"required":["AssetPath"]})json")
+			},
+			{
+				TEXT("get_state_tree_catalog"),
+				TEXT("Return a machine-readable inventory for StateTree authoring. Each entry is {path, displayName, params:[{name,type,elementType?}]} where params are the exact keys build_state_tree accepts under tasks[].params / enterConditions[].params - a param name not listed there is ignored by the reflection writer, so read this first instead of guessing. Sections: tasks, conditions, bt (existing BehaviorTree assets), selectionModes. Read-only."),
+				TEXT(R"json({"type":"object","properties":{"SectionJson":{"type":["object","string"],"description":"Optional {\"section\":\"tasks\"|\"conditions\"|\"bt\"|\"all\"}; defaults to all."}},"required":[]})json")
 			},
 			{
 				TEXT("start_verify"),
@@ -300,6 +321,41 @@ namespace
 				}
 			}
 			LibraryResult = UBTForgeCatalogLibrary::GetCapabilityCatalog(SectionJson);
+		}
+		else if (ToolName == TEXT("build_state_tree"))
+		{
+			FString SpecJson;
+			if (GetToolArgAsJsonText(Args, TEXT("SpecJson"), SpecJson, ArgError))
+			{
+				LibraryResult = UBTForgeStateTreeLibrary::BuildStateTree(SpecJson);
+			}
+		}
+		else if (ToolName == TEXT("validate_state_tree"))
+		{
+			FString SpecJson;
+			if (GetToolArgAsJsonText(Args, TEXT("SpecJson"), SpecJson, ArgError))
+			{
+				LibraryResult = UBTForgeStateTreeLibrary::ValidateStateTree(SpecJson);
+			}
+		}
+		else if (ToolName == TEXT("inspect_state_tree"))
+		{
+			if (bHasAssetPath)
+			{
+				LibraryResult = UBTForgeStateTreeLibrary::InspectStateTree(AssetPath);
+			}
+		}
+		else if (ToolName == TEXT("get_state_tree_catalog"))
+		{
+			FString SectionJson;
+			if (Args.IsValid() && Args->HasField(TEXT("SectionJson")))
+			{
+				if (!GetToolArgAsJsonText(Args, TEXT("SectionJson"), SectionJson, ArgError))
+				{
+					return MakeToolErrorText(ArgError);
+				}
+			}
+			LibraryResult = UBTForgeStateTreeLibrary::GetStateTreeCatalog(SectionJson);
 		}
 		else if (ToolName == TEXT("inspect_references"))
 		{

@@ -3,6 +3,8 @@
 #include "AIController.h"
 #include "BehaviorTree/BehaviorTree.h"
 #include "BehaviorTree/BehaviorTreeComponent.h"
+#include "StateTree.h"
+#include "Components/StateTreeComponent.h"
 #include "BehaviorTree/BlackboardComponent.h"
 #include "BehaviorTreeDelegates.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType.h"
@@ -523,6 +525,59 @@ bool FBTForgeVerifyOptions::Parse(const FString& OptionsJson, FString& OutError)
 		return false;
 	}
 	MapPath = Root->HasField(TEXT("mapPath")) ? Root->GetStringField(TEXT("mapPath")) : FString();
+	// Optional StateTree layer: runs next to the BT fixture, asserts state entry.
+	StateTreePath = Root->HasField(TEXT("stateTree")) ? Root->GetStringField(TEXT("stateTree")) : FString();
+	if (Root->HasField(TEXT("expectedStates")))
+	{
+		const TArray<TSharedPtr<FJsonValue>>* States = nullptr;
+		if (Root->TryGetArrayField(TEXT("expectedStates"), States))
+		{
+			for (const TSharedPtr<FJsonValue>& Value : *States)
+			{
+				FString Name;
+				if (Value.IsValid() && Value->TryGetString(Name) && !Name.IsEmpty())
+				{
+					ExpectedStates.Add(Name);
+				}
+			}
+		}
+	}
+	if (!StateTreePath.IsEmpty() && !ExpectedStates.Num())
+	{
+		OutError = TEXT("stateTree was given but expectedStates is empty: the harness would report a pass without asserting anything");
+		return false;
+	}
+	if (Root->HasField(TEXT("forbiddenStates")))
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Forbidden = nullptr;
+		if (Root->TryGetArrayField(TEXT("forbiddenStates"), Forbidden))
+		{
+			for (const TSharedPtr<FJsonValue>& Value : *Forbidden)
+			{
+				FString Name;
+				if (Value.IsValid() && Value->TryGetString(Name) && !Name.IsEmpty())
+				{
+					ForbiddenStates.Add(Name);
+				}
+			}
+		}
+	}
+	Root->TryGetNumberField(TEXT("minStateDwellSec"), MinStateDwellSec);
+	if (Root->HasField(TEXT("expectedTransitions")))
+	{
+		const TArray<TSharedPtr<FJsonValue>>* ExpectedTransitionsJson = nullptr;
+		if (Root->TryGetArrayField(TEXT("expectedTransitions"), ExpectedTransitionsJson))
+		{
+			for (const TSharedPtr<FJsonValue>& Value : *ExpectedTransitionsJson)
+			{
+				FString Pair;
+				if (Value.IsValid() && Value->TryGetString(Pair) && Pair.Contains(TEXT(">")))
+				{
+					ExpectedTransitions.Add(Pair);
+				}
+			}
+		}
+	}
 	Mode = Root->HasField(TEXT("mode")) ? Root->GetStringField(TEXT("mode")) : FString();
 	if (Mode.IsEmpty())
 	{
@@ -1177,6 +1232,39 @@ void FBTForgeVerifyManager::StartBTVerification()
 	Controller->BrainComponent = BTComponent;
 	Session.BTComp = BTComponent;
 
+	// Optional StateTree decision layer on the same fixture pawn: ST decides, the
+	// BT below executes. Started before the tree so early states land in the timeline.
+	if (!Session.Options.StateTreePath.IsEmpty())
+	{
+		UStateTree* StateTreeAsset = LoadObject<UStateTree>(nullptr, *Session.Options.StateTreePath);
+		if (StateTreeAsset == nullptr)
+		{
+			AbortToIdle(FString::Printf(TEXT("stateTree asset not found: %s"), *Session.Options.StateTreePath));
+			return;
+		}
+		APawn* FixturePawn = Session.FixturePawn.Get();
+		if (FixturePawn == nullptr)
+		{
+			AbortToIdle(TEXT("stateTree was requested but the fixture pawn is missing"));
+			return;
+		}
+		UStateTreeComponent* STComponent = NewObject<UStateTreeComponent>(FixturePawn, TEXT("BTForgeVerifyStateTree"));
+		if (STComponent == nullptr)
+		{
+			AbortToIdle(TEXT("could not create a StateTreeComponent on the fixture pawn"));
+			return;
+		}
+		// Order matters: registering on an already-begun PIE world fires BeginPlay
+		// immediately, and UStateTreeComponent::BeginPlay validates the reference -
+		// assigning the asset first avoids "The State Tree asset is not set" errors.
+		STComponent->SetStartLogicAutomatically(false);
+		STComponent->SetStateTree(StateTreeAsset);
+		STComponent->RegisterComponent();
+		STComponent->StartLogic();
+		Session.STComp = STComponent;
+		Session.bSTStarted = true;
+	}
+
 	const EBTExecutionMode::Type ExecMode = Session.Options.Mode == TEXT("Looped")
 		? EBTExecutionMode::Looped
 		: EBTExecutionMode::SingleRun;
@@ -1213,6 +1301,40 @@ void FBTForgeVerifyManager::StartBTVerification()
 
 void FBTForgeVerifyManager::RecordSample(double Elapsed)
 {
+	// StateTree sampling happens first: it must be observed even when the BT has
+	// already completed (that is exactly the ST-decides/BT-executes case).
+	if (UStateTreeComponent* STComponent = Session.STComp.Get())
+	{
+		const TArray<FName> ActiveStates = STComponent->GetActiveStateNames();
+		for (const FName& StateName : ActiveStates)
+		{
+			const FString AsString = StateName.ToString();
+			if (!AsString.IsEmpty() && !Session.STStatesSeen.Contains(AsString))
+			{
+				Session.STStatesSeen.Add(AsString);
+				Session.STStateTimeline.Add(AsString);
+				Session.STEntries.Emplace(AsString, FPlatformTime::Seconds());
+				// Transition detection: a newly entered state after another one is a
+				// "From>To" edge. Sampling is frame-driven, so a transition that enters
+				// and leaves between two samples is not observable - the result reports
+				// the sampling interval for that reason.
+				if (!Session.STPreviousState.IsEmpty() && Session.STPreviousState != AsString)
+				{
+					Session.STTransitionsSeen.Add(FString::Printf(TEXT("%s>%s"), *Session.STPreviousState, *AsString));
+				}
+				Session.STPreviousState = AsString;
+			}
+		}
+		// Dwell tracking via entry timestamps (see STEntries): robust against sparse sampling.
+		if (ActiveStates.Num() > 0)
+		{
+			if (Session.BTComp.IsValid() && Session.BTComp->IsRunning())
+			{
+				Session.bBTRunningWhileSTActive = true;
+			}
+		}
+	}
+
 	UBehaviorTreeComponent* BTComponent = Session.BTComp.Get();
 	if (BTComponent == nullptr)
 	{
@@ -1598,6 +1720,109 @@ void FBTForgeVerifyManager::FinishSession(const FString& Error)
 		}
 	}
 
+	// StateTree layer assertions (only when an ST asset was supplied): the ST must
+	// start, must enter the expected states in order, and the BT below must have
+	// actually run while a state was active - otherwise "ST + BT" is only a claim.
+	if (!Session.Options.StateTreePath.IsEmpty())
+	{
+		Checks.Add(Session.bSTStarted, TEXT("st_started"),
+			Session.bSTStarted ? TEXT("") : TEXT("StateTreeComponent never started"));
+
+		int32 Cursor = 0;
+		bool bOrdered = true;
+		for (const FString& Expected : Session.Options.ExpectedStates)
+		{
+			int32 Found = INDEX_NONE;
+			for (int32 Index = Cursor; Index < Session.STStateTimeline.Num(); ++Index)
+			{
+				if (Session.STStateTimeline[Index] == Expected)
+				{
+					Found = Index;
+					break;
+				}
+			}
+			if (Found == INDEX_NONE)
+			{
+				bOrdered = false;
+				break;
+			}
+			Cursor = Found + 1;
+		}
+		const FString TimelineText = Session.STStateTimeline.Num() > 0
+			? FString::Join(Session.STStateTimeline, TEXT(" -> "))
+			: FString(TEXT("<no state became active>"));
+		Checks.Add(bOrdered, TEXT("st_expected_states_seen"),
+			bOrdered ? TimelineText : FString::Printf(TEXT("expected [%s] as an ordered subsequence; timeline: %s"),
+				*FString::Join(Session.Options.ExpectedStates, TEXT(", ")), *TimelineText));
+
+		Checks.Add(Session.bBTRunningWhileSTActive, TEXT("st_bt_ran_while_active"),
+			Session.bBTRunningWhileSTActive
+				? FString(TEXT("BT was running while an ST state was active"))
+				: FString(TEXT("no BT was running while an ST state was active")));
+
+		if (Session.Options.ForbiddenStates.Num() > 0)
+		{
+			TArray<FString> Violations;
+			for (const FString& Forbidden : Session.Options.ForbiddenStates)
+			{
+				if (Session.STStatesSeen.Contains(Forbidden))
+				{
+					Violations.Add(Forbidden);
+				}
+			}
+			Checks.Add(Violations.Num() == 0, TEXT("st_forbidden_states_absent"),
+				Violations.Num() == 0
+					? FString(TEXT("none of the forbidden states became active"))
+					: FString::Printf(TEXT("forbidden state(s) active: %s"), *FString::Join(Violations, TEXT(", "))));
+		}
+
+		if (Session.Options.MinStateDwellSec > 0.0)
+		{
+			// Derive dwell from entry timestamps before asserting.
+			{
+				const double EndTime = FPlatformTime::Seconds();
+				for (int32 Index = 0; Index < Session.STEntries.Num(); ++Index)
+				{
+					const double Start = Session.STEntries[Index].Value;
+					const double Next = (Index + 1 < Session.STEntries.Num()) ? Session.STEntries[Index + 1].Value : EndTime;
+					Session.STStateDwellSec.Add(Session.STEntries[Index].Key, FMath::Max(0.0, Next - Start));
+				}
+			}
+			TArray<FString> TooShort;
+			for (const FString& Expected : Session.Options.ExpectedStates)
+			{
+				const double* Dwell = Session.STStateDwellSec.Find(Expected);
+				const double Actual = Dwell != nullptr ? *Dwell : 0.0;
+				if (Actual < Session.Options.MinStateDwellSec)
+				{
+					TooShort.Add(FString::Printf(TEXT("%s=%.2fs"), *Expected, Actual));
+				}
+			}
+			Checks.Add(TooShort.Num() == 0, TEXT("st_min_dwell"),
+				TooShort.Num() == 0
+					? FString::Printf(TEXT("every expected state stayed active >= %.2fs"), Session.Options.MinStateDwellSec)
+					: FString::Printf(TEXT("shorter than %.2fs: %s (sampling is frame-driven)"),
+						Session.Options.MinStateDwellSec, *FString::Join(TooShort, TEXT(", "))));
+		}
+
+		if (Session.Options.ExpectedTransitions.Num() > 0)
+		{
+			TArray<FString> Missing;
+			for (const FString& Expected : Session.Options.ExpectedTransitions)
+			{
+				if (!Session.STTransitionsSeen.Contains(Expected))
+				{
+					Missing.Add(Expected);
+				}
+			}
+			Checks.Add(Missing.Num() == 0, TEXT("st_expected_transitions_seen"),
+				Missing.Num() == 0
+					? FString::Printf(TEXT("observed: %s"), *FString::Join(Session.STTransitionsSeen.Array(), TEXT(", ")))
+					: FString::Printf(TEXT("never observed: %s (observed: %s)"),
+						*FString::Join(Missing, TEXT(", ")), *FString::Join(Session.STTransitionsSeen.Array(), TEXT(", "))));
+		}
+	}
+
 	const bool bTreeRunning = BTComponent != nullptr && BTComponent->IsRunning();
 	if (Session.Options.Mode == TEXT("Looped"))
 	{
@@ -1690,12 +1915,35 @@ void FBTForgeVerifyManager::FinishSession(const FString& Error)
 	Session.State = bPass ? FBTForgeVerifySession::EState::Done : FBTForgeVerifySession::EState::Failed;
 	Session.Error = Error.IsEmpty() ? (bPass ? FString() : Checks.Summary()) : Error;
 
+	FString StateTreeJson = TEXT("null");
+	if (!Session.Options.StateTreePath.IsEmpty())
+	{
+		FString DwellJson;
+		{
+			TArray<FString> Pairs;
+			for (const TPair<FString, double>& Pair : Session.STStateDwellSec)
+			{
+				Pairs.Add(FString::Printf(TEXT("\"%s\":%.2f"), *JsonEscape(Pair.Key), Pair.Value));
+			}
+			DwellJson = FString::Join(Pairs, TEXT(","));
+		}
+		StateTreeJson = FString::Printf(
+			TEXT("{\"asset\":\"%s\",\"started\":%s,\"expected\":%s,\"timeline\":%s,\"btRunningWhileActive\":%s,\"transitions\":%s,\"dwellSec\":{%s}}"),
+			*JsonEscape(Session.Options.StateTreePath),
+			Session.bSTStarted ? TEXT("true") : TEXT("false"),
+			*JsonStringArray(Session.Options.ExpectedStates),
+			*JsonStringArray(Session.STStateTimeline),
+			Session.bBTRunningWhileSTActive ? TEXT("true") : TEXT("false"),
+			*JsonStringArray(Session.STTransitionsSeen.Array()),
+			*DwellJson);
+	}
+
 	Session.ResultJson = FString::Printf(
 		TEXT("{\"ok\":true,\"sessionId\":\"%s\",\"status\":\"%s\",\"kind\":\"bt\",\"pass\":%s,")
 		TEXT("\"error\":\"%s\",\"checks\":[%s],\"checksPassed\":%d,\"checksTotal\":%d,\"samples\":[%s],")
 		TEXT("\"activeTasksSeen\":[%s],\"branchVisits\":{%s},\"durationSec\":%.2f,\"frameMaxSec\":%.3f,\"pawnDisplacement\":%.1f,")
 		TEXT("\"pawnStart\":[%.1f,%.1f,%.1f],\"pawnEnd\":[%.1f,%.1f,%.1f],\"pawnStartCaptured\":%s,")
-		TEXT("\"mapPath\":\"%s\",\"fixture\":{\"controller\":%s,\"pawn\":%s},")
+		TEXT("\"mapPath\":\"%s\",\"fixture\":{\"controller\":%s,\"pawn\":%s},\"stateTree\":%s,")
 		TEXT("\"blackboardFinal\":{%s},\"logErrors\":%s,\"logWarnings\":%s,\"logWarningsCount\":%d,\"elapsedSec\":%.2f}"),
 		*Session.SessionId,
 		bPass ? TEXT("done") : TEXT("failed"),
@@ -1717,6 +1965,7 @@ void FBTForgeVerifyManager::FinishSession(const FString& Error)
 		*JsonEscape(Session.Options.ResolvedMapPath),
 		Session.FixtureController.IsValid() ? TEXT("true") : TEXT("false"),
 		Session.FixturePawn.IsValid() ? TEXT("true") : TEXT("false"),
+		*StateTreeJson,
 		*BlackboardFinal,
 		*JsonStringArray(Session.LogErrors),
 		*JsonStringArray(Session.LogWarnings),
@@ -1770,3 +2019,4 @@ void FBTForgeVerifyManager::AbortToIdle(const FString& Error)
 	SaveResultToDisk(Session.SessionId, Session.ResultJson);
 	FHttpServerModule::Get().StartAllListeners();
 }
+

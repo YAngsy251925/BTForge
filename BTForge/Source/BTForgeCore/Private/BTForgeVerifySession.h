@@ -27,6 +27,7 @@ class AAIController;
 class APawn;
 class UBehaviorTree;
 class UBehaviorTreeComponent;
+class UStateTreeComponent;
 class UBlackboardComponent;
 class UBlackboardKeyType;
 class UWorld;
@@ -58,6 +59,18 @@ struct FBTForgeVerifyOptions
 	FString QueryRunMode;         // eqs: optional override (SingleResult/AllMatching/...)
 	TSharedPtr<FJsonObject> QueryParams;    // eqs: optional {"Name": number}
 
+	/** Optional StateTree asset. When set, the fixture runs an ST layer next to the
+	 *  BT and the result carries a stateTree section (state timeline + checks). */
+	FString StateTreePath;
+	/** State names that must be entered, as an ordered subsequence of the timeline. */
+	TArray<FString> ExpectedStates;
+	/** States that must never become active (e.g. a fallback that should not trigger). */
+	TArray<FString> ForbiddenStates;
+	/** Every expected state must stay active at least this long (0 = no assertion). */
+	double MinStateDwellSec = 0.0;
+	/** Transitions that must fire, written "From>To" (either side may be a state name). */
+	TArray<FString> ExpectedTransitions;
+
 	/** Map actually handed to PIE; filled in by StartVerify (auto-defaults for bareGameMode). */
 	FString ResolvedMapPath;
 	bool bMapAutoDefaulted = false;
@@ -85,6 +98,19 @@ struct FBTForgeVerifySession
 	TWeakObjectPtr<APawn> FixturePawn;
 	TWeakObjectPtr<UBehaviorTreeComponent> BTComp;
 	TWeakObjectPtr<UBlackboardComponent> BBComp;
+	/** StateTree layer, present only when Options.StateTreePath is set. */
+	TWeakObjectPtr<UStateTreeComponent> STComp;
+	TArray<FString> STStateTimeline;   // ordered, de-duplicated state entries
+	TSet<FString> STStatesSeen;
+	TMap<FString, double> STStateDwellSec;   // computed at result time from the seen window
+	/** Entry timestamp for every newly entered state, in order. Dwell is derived from
+	 *  consecutive entries (and the session end for the last one) so it does not depend
+	 *  on how often the sampler happens to run. */
+	TArray<TPair<FString, double>> STEntries;
+	TSet<FString> STTransitionsSeen;         // "From>To" pairs observed on state change
+	FString STPreviousState;
+	bool bSTStarted = false;
+	bool bBTRunningWhileSTActive = false;
 
 	FVector PawnStartLocation = FVector::ZeroVector;  // captured right before the tree starts
 	bool bPawnStartCaptured = false;
@@ -154,3 +180,4 @@ private:
 
 	FBTForgeVerifySession Session;
 };
+
